@@ -145,6 +145,9 @@ func TestTUI_MultipleClose(t *testing.T) {
 	ctx := context.Background()
 	tui.Close(ctx)
 	tui.Close(ctx) // Close again should be safe
+	if tui.state != tuiIdle {
+		t.Fatalf("Close changed idle state to %v", tui.state)
+	}
 
 	tui2 := NewTUI(&buf)
 	waitDone := make(chan struct{})
@@ -234,14 +237,39 @@ func TestModels_UpdateNoticeMsg(t *testing.T) {
 }
 
 func TestTUI_DisplayUpdateNotice_BeforeStart(t *testing.T) {
-	tui := NewTUI(&bytes.Buffer{})
+	msgs := make(chan tea.Msg, 16)
+	tui := headlessTUI(&bytes.Buffer{})
 	tui.DisplayUpdateNotice(context.Background(), domain.UpdateNotice{Current: "v1.2.0", Latest: "v1.3.0"})
 
 	if tui.notice == nil || tui.notice.Latest != "v1.3.0" {
 		t.Fatalf("notice not kept for start: %+v", tui.notice)
 	}
 
-	var _ UpdateNotifier = tui
+	if err := tui.startWithModel(recordingModel{msgs: msgs}); err != nil {
+		t.Fatalf("startWithModel error = %v", err)
+	}
+	t.Cleanup(func() { tui.Close(context.Background()) })
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case msg := <-msgs:
+			if notice, ok := msg.(updateNoticeMsg); ok {
+				if notice.latest != "v1.3.0" {
+					t.Fatalf("notice.latest = %q, want v1.3.0", notice.latest)
+				}
+				if extra := sentOf[updateNoticeMsg](t, tui, msgs); len(extra) != 0 {
+					t.Fatalf("unexpected extra notices: %+v", extra)
+				}
+
+				var _ UpdateNotifier = tui
+
+				return
+			}
+		case <-deadline:
+			t.Fatal("updateNoticeMsg was not sent on start")
+		}
+	}
 }
 
 func TestJoinLines(t *testing.T) {
@@ -499,8 +527,9 @@ func TestTUI_CloseQuitsEvenWhenCanceled(t *testing.T) {
 		t.Fatal("Close with a canceled context did not quit the program")
 	}
 
-	// Second Close and Start after Close are no-ops.
+	// Second Close, Wait, and Start after Close are no-ops.
 	tui.Close(context.Background())
+	tui.Wait(context.Background())
 
 	if err := tui.Start(context.Background()); err != nil {
 		t.Fatalf("Start after Close error = %v", err)
@@ -511,120 +540,33 @@ func TestTUI_CloseQuitsEvenWhenCanceled(t *testing.T) {
 	}
 }
 
-func TestTUI_CloseAndWaitWhenIdleOrClosedReturn(t *testing.T) {
-	tui := NewTUI(&bytes.Buffer{})
+func TestTUI_WaitBlocksUntilQuitOrCancel(t *testing.T) {
+	for _, name := range []string{"close", "cancel"} {
+		t.Run(name, func(t *testing.T) {
+			tui, _ := startRecording(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
 
-	returned := make(chan struct{})
+			waited := make(chan struct{})
+			go func() {
+				tui.Wait(ctx)
+				close(waited)
+			}()
 
-	go func() {
-		tui.Close(context.Background())
-		tui.Wait(context.Background())
-		close(returned)
-	}()
-
-	if !isDone(returned, 5*time.Second) {
-		t.Fatal("Close and Wait did not return for an idle TUI")
-	}
-
-	if tui.state != tuiIdle {
-		t.Fatalf("Close changed idle state to %v", tui.state)
-	}
-
-	tui.state = tuiClosed
-
-	returnedClosed := make(chan struct{})
-
-	go func() {
-		tui.Close(context.Background())
-		tui.Wait(context.Background())
-		close(returnedClosed)
-	}()
-
-	if !isDone(returnedClosed, 5*time.Second) {
-		t.Fatal("Close and Wait did not return for a closed TUI")
-	}
-}
-
-func TestTUI_WaitReturnsWhenContextCanceled(t *testing.T) {
-	tui, _ := startRecording(t)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	waited := make(chan struct{})
-
-	go func() {
-		tui.Wait(ctx)
-		close(waited)
-	}()
-
-	if isDone(waited, 50*time.Millisecond) {
-		t.Fatal("Wait returned while the program runs")
-	}
-
-	cancel()
-
-	if !isDone(waited, 5*time.Second) {
-		t.Fatal("Wait did not return after ctx was canceled")
-	}
-
-	tui.Close(ctx)
-
-	if tui.state != tuiClosed || !isDone(tui.done, 5*time.Second) {
-		t.Fatal("Close after Wait did not quit the program")
-	}
-}
-
-func TestTUI_DisplayUpdateNotice_SentOnceOnStart(t *testing.T) {
-	msgs := make(chan tea.Msg, 16)
-	tui := headlessTUI(&bytes.Buffer{})
-
-	tui.DisplayUpdateNotice(context.Background(), domain.UpdateNotice{Latest: "v2.0.0"})
-
-	if err := tui.startWithModel(recordingModel{msgs: msgs}); err != nil {
-		t.Fatalf("startWithModel error = %v", err)
-	}
-
-	t.Cleanup(func() { tui.Close(context.Background()) })
-
-	// Wait until the goroutine started in startWithModel delivers the notice.
-	deadline := time.After(5 * time.Second)
-	for {
-		select {
-		case msg := <-msgs:
-			if notice, ok := msg.(updateNoticeMsg); ok {
-				if notice.latest != "v2.0.0" {
-					t.Fatalf("notice.latest = %q, want v2.0.0", notice.latest)
-				}
-
-				// After Close, another notice must not be sent.
-				tui.Close(context.Background())
-				tui.DisplayUpdateNotice(context.Background(), domain.UpdateNotice{Latest: "v2.1.0"})
-
-				return
+			if isDone(waited, 50*time.Millisecond) {
+				t.Fatal("Wait returned while the program runs")
 			}
-		case <-deadline:
-			t.Fatal("updateNoticeMsg was not sent on start")
-		}
-	}
-}
 
-func TestTUI_WaitBlocksUntilTheProgramQuits(t *testing.T) {
-	tui, _ := startRecording(t)
+			if name == "close" {
+				tui.Close(ctx)
+			} else {
+				cancel()
+			}
 
-	waited := make(chan struct{})
-
-	go func() {
-		tui.Wait(context.Background())
-		close(waited)
-	}()
-
-	if isDone(waited, 50*time.Millisecond) {
-		t.Fatal("Wait returned while the program runs")
-	}
-
-	tui.Close(context.Background())
-
-	if !isDone(waited, 5*time.Second) {
-		t.Fatal("Wait did not return after the program quit")
+			if !isDone(waited, 5*time.Second) {
+				t.Fatalf("Wait did not return after %s", name)
+			}
+		})
 	}
 }
 
