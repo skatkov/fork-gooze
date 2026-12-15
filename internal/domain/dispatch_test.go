@@ -17,52 +17,48 @@ import (
 	rpt "gooze.dev/pkg/gooze/pkg/report"
 )
 
-func TestHasMultiplePackages(t *testing.T) {
-	assert.False(t, hasMultiplePackages(nil))
+func TestPackageStates(t *testing.T) {
+	var nilStates *packageStates
+	nilStates.markReady("/repo/a")
 
-	check := func(t *testing.T, sources []rpt.Source, want bool) {
-		t.Helper()
+	s := newPackageStates()
+	assert.Equal(t, pkgUnseen, s.state("/repo/a"))
 
-		spill, err := pkg.FromSlice(sources)
-		require.NoError(t, err)
-		defer spill.Close()
+	// Out-of-order transitions are ignored.
+	s.markReady("/repo/a")
+	assert.Equal(t, pkgUnseen, s.state("/repo/a"))
+	s.markDrained("/repo/a")
+	assert.Equal(t, pkgUnseen, s.state("/repo/a"))
 
-		assert.Equal(t, want, hasMultiplePackages(spill))
-	}
+	// Valid lifecycle: unseen -> preparing -> ready -> drained.
+	s.startPreparing("/repo/a")
+	assert.Equal(t, pkgPreparing, s.state("/repo/a"))
+	s.markDrained("/repo/a")
+	assert.Equal(t, pkgPreparing, s.state("/repo/a"))
 
-	check(t, nil, false)
-	check(t, []rpt.Source{{}}, false)
-	check(t, []rpt.Source{
-		{Origin: &rpt.File{FullPath: "/repo/a/one.go"}},
-		{Origin: &rpt.File{FullPath: "/repo/a/two.go"}},
-	}, false)
-	check(t, []rpt.Source{
-		{},
-		{Origin: &rpt.File{FullPath: "/repo/a/one.go"}},
-		{Origin: &rpt.File{FullPath: "/repo/b/two.go"}},
-	}, true)
-}
+	s.markReady("/repo/a")
+	assert.Equal(t, pkgReady, s.state("/repo/a"))
 
-func TestPackageReadiness(t *testing.T) {
-	var nilReady *packageReadiness
-	nilReady.markReady("/repo/a")
+	// Idempotent markReady / startPreparing do not regress or block.
+	s.markReady("/repo/a")
+	s.startPreparing("/repo/a")
+	assert.Equal(t, pkgReady, s.state("/repo/a"))
 
-	r := newPackageReadiness()
-	assert.False(t, r.isReady("/repo/a"))
-
-	r.markReady("/repo/a")
-	assert.True(t, r.isReady("/repo/a"))
-
-	// Idempotent second markReady does not block even when sig is full.
-	r.markReady("/repo/a")
-	r.markReady("/repo/b")
-	assert.True(t, r.isReady("/repo/b"))
+	s.startPreparing("/repo/b")
+	s.markReady("/repo/b")
+	assert.Equal(t, pkgReady, s.state("/repo/b"))
 
 	select {
-	case <-r.sig:
+	case <-s.sig:
 	default:
 		t.Fatal("expected readiness signal")
 	}
+
+	s.markDrained("/repo/a")
+	assert.Equal(t, pkgDrained, s.state("/repo/a"))
+	s.markReady("/repo/a")
+	s.startPreparing("/repo/a")
+	assert.Equal(t, pkgDrained, s.state("/repo/a"))
 }
 
 func dispatchMut(pkgName, file, id string) m.Mutation {
@@ -97,7 +93,7 @@ func TestDispatchInterleaved_ScoutsPackagesInParallel(t *testing.T) {
 
 	queues := makeQueues(3)
 	results := make(chan mutationOutcome, len(muts))
-	readiness := newPackageReadiness()
+	states := newPackageStates()
 
 	var (
 		scoutsArrived atomic.Int32
@@ -115,7 +111,7 @@ func TestDispatchInterleaved_ScoutsPackagesInParallel(t *testing.T) {
 
 			for mut := range q {
 				dir := packageDir(mut)
-				if !readiness.isReady(dir) {
+				if states.state(dir) == pkgPreparing {
 					if scoutsArrived.Add(1) == 3 {
 						close(allScoutsIn)
 					}
@@ -126,7 +122,7 @@ func TestDispatchInterleaved_ScoutsPackagesInParallel(t *testing.T) {
 						return
 					}
 
-					readiness.markReady(dir)
+					states.markReady(dir)
 				}
 
 				seenMu.Lock()
@@ -136,7 +132,7 @@ func TestDispatchInterleaved_ScoutsPackagesInParallel(t *testing.T) {
 		}(q)
 	}
 
-	err = dispatchInterleaved(ctx, spill, nil, nil, queues, readiness, results)
+	err = dispatchInterleaved(ctx, spill, nil, nil, queues, states, results)
 	closeQueues(queues)
 	wg.Wait()
 
@@ -161,7 +157,7 @@ func TestDispatchInterleaved_IdleWorkersSwarmFastPackageWhileSlowCompiles(t *tes
 
 	queues := makeQueues(4)
 	results := make(chan mutationOutcome, len(muts))
-	readiness := newPackageReadiness()
+	states := newPackageStates()
 
 	var (
 		fastDoneCount atomic.Int32
@@ -181,7 +177,7 @@ func TestDispatchInterleaved_IdleWorkersSwarmFastPackageWhileSlowCompiles(t *tes
 
 			for mut := range q {
 				dir := packageDir(mut)
-				if dir == slowDir && !readiness.isReady(dir) {
+				if dir == slowDir && states.state(dir) == pkgPreparing {
 					select {
 					case <-fastAllDone:
 					case <-ctx.Done():
@@ -189,7 +185,7 @@ func TestDispatchInterleaved_IdleWorkersSwarmFastPackageWhileSlowCompiles(t *tes
 					}
 				}
 
-				readiness.markReady(dir)
+				states.markReady(dir)
 
 				seenMu.Lock()
 				seen = append(seen, mut.ID)
@@ -202,7 +198,7 @@ func TestDispatchInterleaved_IdleWorkersSwarmFastPackageWhileSlowCompiles(t *tes
 		}(q)
 	}
 
-	err = dispatchInterleaved(ctx, spill, nil, nil, queues, readiness, results)
+	err = dispatchInterleaved(ctx, spill, nil, nil, queues, states, results)
 	closeQueues(queues)
 	wg.Wait()
 
@@ -222,8 +218,8 @@ func TestDispatchInterleaved_WindowedPackagesNonContiguousAndImmediate(t *testin
 	// 4 runnable packages across 2 workers (window size 2), including:
 	// - an equivalent mutant (immediate result, no active window slot)
 	// - a single-mutant package (p2, no pending spill allocated)
-	// - non-contiguous files for p1 (p1/a.go then p2 then p1/z.go)
-	// - a fail-fast-skipped file in p1 (skipped in fillWindow and drainPackage)
+	// - non-contiguous files for p1 (both while active and after p1 is pkgDrained)
+	// - a fail-fast-skipped file in p1
 	muts := []m.Mutation{
 		eqMut,
 		dispatchMut("p1", "a.go", "p1-1"),
@@ -234,6 +230,7 @@ func TestDispatchInterleaved_WindowedPackagesNonContiguousAndImmediate(t *testin
 		dispatchMut("p3", "c.go", "p3-1"),
 		dispatchMut("p3", "c.go", "p3-2"),
 		dispatchMut("p4", "d.go", "p4-1"),
+		dispatchMut("p1", "late.go", "p1-4"),
 	}
 	spill, err := pkg.FromSlice(muts)
 	require.NoError(t, err)
@@ -244,7 +241,7 @@ func TestDispatchInterleaved_WindowedPackagesNonContiguousAndImmediate(t *testin
 
 	queues := makeQueues(2)
 	results := make(chan mutationOutcome, len(muts))
-	readiness := newPackageReadiness()
+	states := newPackageStates()
 
 	var (
 		seenMu sync.Mutex
@@ -259,7 +256,7 @@ func TestDispatchInterleaved_WindowedPackagesNonContiguousAndImmediate(t *testin
 			defer wg.Done()
 
 			for mut := range q {
-				readiness.markReady(packageDir(mut))
+				states.markReady(packageDir(mut))
 
 				seenMu.Lock()
 				seen = append(seen, mut.ID)
@@ -268,13 +265,13 @@ func TestDispatchInterleaved_WindowedPackagesNonContiguousAndImmediate(t *testin
 		}(q)
 	}
 
-	err = dispatchInterleaved(ctx, spill, nil, watch, queues, readiness, results)
+	err = dispatchInterleaved(ctx, spill, nil, watch, queues, states, results)
 	closeQueues(queues)
 	wg.Wait()
 	close(results)
 
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"p1-1", "p1-2", "p1-3", "p2-1", "p3-1", "p3-2", "p4-1"}, seen)
+	assert.ElementsMatch(t, []string{"p1-1", "p1-2", "p1-3", "p1-4", "p2-1", "p3-1", "p3-2", "p4-1"}, seen)
 
 	var immediate []string
 	for out := range results {
@@ -296,14 +293,14 @@ func TestDispatchInterleaved_CancellationAndSpillError(t *testing.T) {
 
 		queues := makeQueues(2)
 		results := make(chan mutationOutcome, 2)
-		readiness := newPackageReadiness()
+		states := newPackageStates()
 
 		go func() {
 			<-queues[0]
 			cancel()
 		}()
 
-		err = dispatchInterleaved(ctx, spill, nil, nil, queues, readiness, results)
+		err = dispatchInterleaved(ctx, spill, nil, nil, queues, states, results)
 		closeQueues(queues)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
@@ -314,7 +311,7 @@ func TestDispatchInterleaved_CancellationAndSpillError(t *testing.T) {
 		require.NoError(t, spill.Close())
 
 		queues := makeQueues(2)
-		err = dispatchInterleaved(context.Background(), spill, nil, nil, queues, newPackageReadiness(), make(chan mutationOutcome, 1))
+		err = dispatchInterleaved(context.Background(), spill, nil, nil, queues, newPackageStates(), make(chan mutationOutcome, 1))
 		closeQueues(queues)
 		require.Error(t, err)
 	})

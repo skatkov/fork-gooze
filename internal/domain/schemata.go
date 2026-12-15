@@ -359,8 +359,24 @@ type schemataWorkspace struct {
 	schemata *schemataCache
 }
 
-func (c *schemataCache) wrap(ws Workspace) *schemataWorkspace {
-	return &schemataWorkspace{Workspace: ws, schemata: c}
+type schemataCheckingWorkspace struct {
+	schemataWorkspace
+	checker TestChecker
+}
+
+// wrap returns a Workspace backed by c's compiled schemata binaries, preserving
+// TestChecker support only when ws itself implements TestChecker.
+func (c *schemataCache) wrap(ws Workspace) Workspace {
+	if c == nil {
+		return ws
+	}
+
+	wrapped := schemataWorkspace{Workspace: ws, schemata: c}
+	if checker, ok := ws.(TestChecker); ok {
+		return &schemataCheckingWorkspace{schemataWorkspace: wrapped, checker: checker}
+	}
+
+	return &wrapped
 }
 
 func (w *schemataWorkspace) Run(ctx context.Context, mutation m.Mutation) (m.Result, error) {
@@ -371,23 +387,31 @@ func (w *schemataWorkspace) Run(ctx context.Context, mutation m.Mutation) (m.Res
 	return w.Workspace.Run(ctx, mutation)
 }
 
-func (w *schemataWorkspace) baselineChecker(fallback TestChecker) TestChecker {
-	if w.schemata == nil {
-		return fallback
+func (w *schemataWorkspace) TestCoverage(ctx context.Context, mutation m.Mutation, perTest bool) (*TestCoverage, error) {
+	reader, ok := w.Workspace.(TestCoverageReader)
+	if !ok {
+		return nil, nil //nolint:nilnil // nil: the underlying workspace can't map coverage.
 	}
 
-	return schemataBaselineChecker{schemata: w.schemata, fallback: fallback}
+	return reader.TestCoverage(ctx, mutation, perTest)
 }
 
-type schemataBaselineChecker struct {
-	schemata *schemataCache
-	fallback TestChecker
-}
+// CheckTests compiles the package's schemata binary once and runs the baseline
+// against it with GOOZE_ACTIVE_MUTANT="", falling back to the underlying
+// TestChecker when schemata is unavailable.
+func (w *schemataCheckingWorkspace) CheckTests(ctx context.Context, mutation m.Mutation) error {
+	w.schemata.prepare(ctx, mutation, 0)
 
-func (c schemataBaselineChecker) CheckTests(ctx context.Context, mutation m.Mutation) error {
-	if handled, err := c.schemata.checkTests(ctx, mutation); handled {
+	if ctx.Err() != nil {
+		return &FailingTestsError{
+			Package:  packageOf(mutation.Source.Origin.ShortPath),
+			TimedOut: true,
+		}
+	}
+
+	if handled, err := w.schemata.checkTests(ctx, mutation); handled {
 		return err
 	}
 
-	return c.fallback.CheckTests(ctx, mutation)
+	return w.checker.CheckTests(ctx, mutation)
 }

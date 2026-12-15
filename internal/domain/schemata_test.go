@@ -368,11 +368,11 @@ func TestSchemataCache_CheckTestsReusesCompiledBinary(t *testing.T) {
 		wf := &workflow{progress: startReporter{}}
 		ws := cache.wrap(fallback)
 
-		out1 := wf.runMutation(ctx, ws, checks, nil, mut1, 0, mutantLimits{timeout: time.Minute})
+		out1 := wf.runMutation(ctx, ws, checks, cache, nil, mut1, 0, mutantLimits{timeout: time.Minute})
 		require.NoError(t, out1.err)
 		assert.Equal(t, rpt.Killed, out1.result[mgen.Arithmetic][0].Status)
 
-		out2 := wf.runMutation(ctx, ws, checks, nil, mut2, 0, mutantLimits{timeout: time.Minute})
+		out2 := wf.runMutation(ctx, ws, checks, cache, nil, mut2, 0, mutantLimits{timeout: time.Minute})
 		require.NoError(t, out2.err)
 		assert.Equal(t, rpt.Survived, out2.result[mgen.Arithmetic][0].Status)
 
@@ -426,8 +426,8 @@ func TestSchemataCache_CheckTestsReusesCompiledBinary(t *testing.T) {
 					wf := &workflow{progress: startReporter{}}
 					ws := cache.wrap(fallback)
 
-					o1 := wf.runMutation(ctx, ws, checks, nil, mut1, 0, mutantLimits{timeout: time.Minute})
-					o2 := wf.runMutation(ctx, ws, checks, nil, mut2, 0, mutantLimits{timeout: time.Minute})
+					o1 := wf.runMutation(ctx, ws, checks, cache, nil, mut1, 0, mutantLimits{timeout: time.Minute})
+					o2 := wf.runMutation(ctx, ws, checks, cache, nil, mut2, 0, mutantLimits{timeout: time.Minute})
 					require.ErrorAs(t, o1.err, &failing)
 					require.ErrorAs(t, o2.err, &failing)
 					assert.Equal(t, 1, runner.closeCalls, "binary evicted after failing baseline mutants finish")
@@ -456,7 +456,7 @@ func TestSchemataCache_CheckTestsReusesCompiledBinary(t *testing.T) {
 		wf := &workflow{progress: startReporter{}}
 		ws := cache.wrap(fallback)
 
-		out := wf.runMutation(ctx, ws, checks, nil, mut1, 0, mutantLimits{timeout: time.Minute})
+		out := wf.runMutation(ctx, ws, checks, cache, nil, mut1, 0, mutantLimits{timeout: time.Minute})
 		require.NoError(t, out.err)
 		assert.Equal(t, 1, fallback.checkCalls)
 		assert.Equal(t, 1, fallback.calls)
@@ -465,6 +465,22 @@ func TestSchemataCache_CheckTestsReusesCompiledBinary(t *testing.T) {
 		untracked := testMut(calcDir, "calc", "untracked", "calc.go", subPlus(orig, "-"))
 		_, ok := cache.run(ctx, untracked)
 		assert.False(t, ok)
+
+		// wrap preserves TestChecker absence and TestCoverageReader forwarding.
+		assert.Equal(t, fallback, nilCache.wrap(fallback))
+		plain := &stubFallbackWorkspace{}
+		wrappedPlain := cache.wrap(plain)
+		_, isChecker := wrappedPlain.(TestChecker)
+		assert.False(t, isChecker)
+		cov, err := wrappedPlain.(TestCoverageReader).TestCoverage(ctx, mut1, false)
+		assert.NoError(t, err)
+		assert.Nil(t, cov)
+
+		wantCov := NewTestCoverage()
+		fallback.cov = wantCov
+		gotCov, err := ws.(TestCoverageReader).TestCoverage(ctx, mut1, true)
+		assert.NoError(t, err)
+		assert.Equal(t, wantCov, gotCov)
 	})
 
 	t.Run("cancellation during schemata prepare skips fallback CheckTests", func(t *testing.T) {
@@ -511,11 +527,16 @@ type stubCheckingWorkspace struct {
 	stubFallbackWorkspace
 	checkCalls int
 	checkErr   error
+	cov        *TestCoverage
 }
 
 func (s *stubCheckingWorkspace) CheckTests(_ context.Context, _ m.Mutation) error {
 	s.checkCalls++
 	return s.checkErr
+}
+
+func (s *stubCheckingWorkspace) TestCoverage(_ context.Context, _ m.Mutation, _ bool) (*TestCoverage, error) {
+	return s.cov, nil
 }
 
 type stubSchemataFS struct {

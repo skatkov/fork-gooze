@@ -1,17 +1,13 @@
 package domain
 
 import (
-	"cmp"
 	"context"
-	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"sync"
 
 	m "gooze.dev/pkg/gooze/internal/model"
 	pkg "gooze.dev/pkg/gooze/pkg"
-	rpt "gooze.dev/pkg/gooze/pkg/report"
 )
 
 // maxActivePackages caps how many packages are buffered concurrently during
@@ -19,86 +15,88 @@ import (
 // binaries.
 const maxActivePackages = 32
 
-var errStreamStopped = errors.New("mutation stream stopped")
+// pkgDispatchState tracks the dispatch lifecycle of one package during
+// interleaved multi-package runs:
+//
+//	pkgUnseen ──(scout sent)──► pkgPreparing ──(setup done)──► pkgReady ──(drained)──► pkgDrained
+type pkgDispatchState int
 
-// packageReadiness tracks packages whose one-time setup (baseline check,
-// coverage mapping, and schemata compile) has completed, waking the dispatcher
-// so idle workers immediately run ready packages instead of stalling behind
-// another package's sync.Once.
-type packageReadiness struct {
-	mu    sync.Mutex
-	ready map[string]bool
-	sig   chan struct{}
+const (
+	pkgUnseen    pkgDispatchState = iota // not yet seen; first mutant dispatches as scout
+	pkgPreparing                         // scout running setup; later mutants buffer on disk
+	pkgReady                             // setup complete; waiting to drain buffered mutants
+	pkgDrained                           // drained; any later non-contiguous mutants dispatch directly
+)
+
+// packageStates synchronizes pkgDispatchState transitions between the
+// dispatcher and worker goroutines.
+type packageStates struct {
+	mu     sync.Mutex
+	states map[string]pkgDispatchState
+	sig    chan struct{}
 }
 
-func packageReadinessFor(threads int, multiPkg bool) *packageReadiness {
-	if threads <= 1 || !multiPkg {
-		return nil
+func newPackageStates() *packageStates {
+	return &packageStates{
+		states: map[string]pkgDispatchState{},
+		sig:    make(chan struct{}, 1),
+	}
+}
+
+func (s *packageStates) state(dir string) pkgDispatchState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.states[dir]
+}
+
+// startPreparing transitions dir from pkgUnseen to pkgPreparing.
+func (s *packageStates) startPreparing(dir string) {
+	s.mu.Lock()
+
+	switch s.states[dir] {
+	case pkgUnseen:
+		s.states[dir] = pkgPreparing
+	case pkgPreparing, pkgReady, pkgDrained:
 	}
 
-	return newPackageReadiness()
+	s.mu.Unlock()
 }
 
-func newPackageReadiness() *packageReadiness {
-	return &packageReadiness{
-		ready: map[string]bool{},
-		sig:   make(chan struct{}, 1),
-	}
-}
-
-func (r *packageReadiness) markReady(dir string) {
-	if r == nil {
+// markReady transitions dir from pkgPreparing to pkgReady after its one-time
+// package setup completes, waking the dispatcher.
+func (s *packageStates) markReady(dir string) {
+	if s == nil {
 		return
 	}
 
-	r.mu.Lock()
-	if !r.ready[dir] {
-		r.ready[dir] = true
+	s.mu.Lock()
+
+	switch s.states[dir] {
+	case pkgPreparing:
+		s.states[dir] = pkgReady
 
 		select {
-		case r.sig <- struct{}{}:
+		case s.sig <- struct{}{}:
 		default:
 		}
-	}
-	r.mu.Unlock()
-}
-
-func (r *packageReadiness) isReady(dir string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	return r.ready[dir]
-}
-
-// hasMultiplePackages reports whether sources spans at least two distinct
-// package directories.
-func hasMultiplePackages(sources pkg.FileSpill[rpt.Source]) bool {
-	if sources == nil {
-		return false
+	case pkgUnseen, pkgReady, pkgDrained:
 	}
 
-	first := ""
-	multi := false
+	s.mu.Unlock()
+}
 
-	_ = sources.Range(func(_ uint64, source rpt.Source) error {
-		if multi || source.Origin == nil {
-			return nil
-		}
+// markDrained transitions dir from pkgReady to pkgDrained.
+func (s *packageStates) markDrained(dir string) {
+	s.mu.Lock()
 
-		dir := filepath.Dir(source.Origin.FullPath)
-		if first == "" {
-			first = dir
-			return nil
-		}
+	switch s.states[dir] {
+	case pkgReady:
+		s.states[dir] = pkgDrained
+	case pkgUnseen, pkgPreparing, pkgDrained:
+	}
 
-		if dir != first {
-			multi = true
-		}
-
-		return nil
-	})
-
-	return multi
+	s.mu.Unlock()
 }
 
 // handleImmediate handles a mutation that does not need a worker (skipped by
@@ -157,49 +155,37 @@ func dispatchInterleaved(
 	gate *CoverageIndex,
 	watch *failFastWatch,
 	queues []chan m.Mutation,
-	readiness *packageReadiness,
+	states *packageStates,
 	results chan<- mutationOutcome,
 ) error {
-	streamCtx, cancelStream := context.WithCancel(ctx)
-	stream := make(chan m.Mutation, 1)
-	streamErr := make(chan error, 1)
-
-	go func() {
-		defer close(stream)
-
-		err := mutations.Range(func(_ uint64, mutation m.Mutation) error {
-			select {
-			case stream <- mutation:
-				return nil
-			case <-streamCtx.Done():
-				return errStreamStopped
-			}
-		})
-		if errors.Is(err, errStreamStopped) {
-			err = nil
-		}
-
-		streamErr <- err
-	}()
-
 	d := &pkgDispatcher{
-		gate:      gate,
 		watch:     watch,
 		queues:    queues,
-		results:   results,
-		readiness: readiness,
+		states:    states,
 		maxActive: min(len(queues), maxActivePackages),
-		stream:    stream,
 		byDir:     map[string]*pkgQueue{},
 	}
+	defer d.closeActive()
 
-	err := d.run(ctx)
+	err := mutations.Range(func(_ uint64, mut m.Mutation) error {
+		handled, err := handleImmediate(ctx, mut, gate, watch, results)
+		if handled || err != nil {
+			return err
+		}
 
-	cancelStream()
+		return d.push(ctx, mut)
+	})
+	if err != nil {
+		return err
+	}
 
-	readErr := <-streamErr
+	for len(d.active) > 0 {
+		if err := d.drainOne(ctx); err != nil {
+			return err
+		}
+	}
 
-	return cmp.Or(err, readErr)
+	return nil
 }
 
 type pkgQueue struct {
@@ -221,139 +207,52 @@ func (q *pkgQueue) append(mut m.Mutation) error {
 }
 
 type pkgDispatcher struct {
-	gate      *CoverageIndex
 	watch     *failFastWatch
 	queues    []chan m.Mutation
-	results   chan<- mutationOutcome
-	readiness *packageReadiness
+	states    *packageStates
 	maxActive int
-
-	stream <-chan m.Mutation
-	peeked *m.Mutation
-	eof    bool
 
 	active []*pkgQueue
 	byDir  map[string]*pkgQueue
 }
 
-func (d *pkgDispatcher) run(ctx context.Context) error {
-	defer d.closeActive()
-
-	for {
-		if err := d.fillWindow(ctx); err != nil {
-			return err
-		}
-
-		if len(d.active) == 0 {
-			return nil
-		}
-
-		readyIdx, err := d.waitReady(ctx)
-		if err != nil {
-			return err
-		}
-
-		pq := d.removeActive(readyIdx)
-		if err := d.drainPackage(ctx, pq); err != nil {
-			return err
-		}
-	}
-}
-
-func (d *pkgDispatcher) nextMutation(ctx context.Context) (m.Mutation, bool, error) {
-	if d.peeked != nil {
-		mut := *d.peeked
-		d.peeked = nil
-
-		return mut, true, nil
-	}
-
-	if d.eof {
-		return m.Mutation{}, false, nil
-	}
-
-	select {
-	case mut, ok := <-d.stream:
-		if !ok {
-			d.eof = true
-			return m.Mutation{}, false, nil
-		}
-
-		return mut, true, nil
-	case <-ctx.Done():
-		return m.Mutation{}, false, ctx.Err()
-	}
-}
-
-func (d *pkgDispatcher) fillWindow(ctx context.Context) error {
-	for !d.eof || d.peeked != nil {
-		mut, ok, err := d.nextMutation(ctx)
-		if err != nil || !ok {
-			return err
-		}
-
-		handled, err := handleImmediate(ctx, mut, d.gate, d.watch, d.results)
-		if err != nil {
-			return err
-		}
-
-		if handled {
-			continue
-		}
-
-		full, err := d.admitMutation(ctx, mut)
-		if full || err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func (d *pkgDispatcher) admitMutation(ctx context.Context, mut m.Mutation) (bool, error) {
+func (d *pkgDispatcher) push(ctx context.Context, mut m.Mutation) error {
 	dir := packageDir(mut)
 
-	if pq, exists := d.byDir[dir]; exists {
-		return false, pq.append(mut)
-	}
-
-	if len(d.active) >= d.maxActive {
-		d.peeked = &mut
-		return true, nil
-	}
-
-	pq := &pkgQueue{dir: dir}
-	d.active = append(d.active, pq)
-	d.byDir[dir] = pq
-
-	return false, dispatch(ctx, d.queues, mut)
-}
-
-func (d *pkgDispatcher) waitReady(ctx context.Context) (int, error) {
-	for {
-		for i, pq := range d.active {
-			if d.readiness.isReady(pq.dir) {
-				return i, nil
+	switch d.states.state(dir) {
+	case pkgDrained:
+		return dispatch(ctx, d.queues, mut)
+	case pkgPreparing, pkgReady:
+		return d.byDir[dir].append(mut)
+	case pkgUnseen:
+		if len(d.active) >= d.maxActive {
+			if err := d.drainOne(ctx); err != nil {
+				return err
 			}
 		}
 
-		select {
-		case <-d.readiness.sig:
-		case <-ctx.Done():
-			return -1, ctx.Err()
-		}
+		pq := &pkgQueue{dir: dir}
+		d.active = append(d.active, pq)
+		d.byDir[dir] = pq
+		d.states.startPreparing(dir)
+
+		return dispatch(ctx, d.queues, mut)
+	default:
+		return nil
 	}
 }
 
-func (d *pkgDispatcher) removeActive(idx int) *pkgQueue {
+func (d *pkgDispatcher) drainOne(ctx context.Context) error {
+	idx, err := d.waitReady(ctx)
+	if err != nil {
+		return err
+	}
+
 	pq := d.active[idx]
 	d.active = slices.Delete(d.active, idx, idx+1)
 	delete(d.byDir, pq.dir)
+	d.states.markDrained(pq.dir)
 
-	return pq
-}
-
-func (d *pkgDispatcher) drainPackage(ctx context.Context, pq *pkgQueue) error {
 	if pq.pending == nil {
 		return nil
 	}
@@ -367,6 +266,22 @@ func (d *pkgDispatcher) drainPackage(ctx context.Context, pq *pkgQueue) error {
 
 		return dispatch(ctx, d.queues, mut)
 	})
+}
+
+func (d *pkgDispatcher) waitReady(ctx context.Context) (int, error) {
+	for {
+		for i, pq := range d.active {
+			if d.states.state(pq.dir) == pkgReady {
+				return i, nil
+			}
+		}
+
+		select {
+		case <-d.states.sig:
+		case <-ctx.Done():
+			return -1, ctx.Err()
+		}
+	}
 }
 
 func (d *pkgDispatcher) closeActive() {
