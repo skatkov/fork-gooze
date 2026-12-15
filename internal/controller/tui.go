@@ -147,8 +147,6 @@ func (t *TUI) DisplayEstimation(ctx context.Context, estimation domain.Estimatio
 		return err
 	}
 
-	t.ensureStarted(ctx, WithEstimateMode())
-
 	if err != nil {
 		t.send(estimationMsg{err: err})
 		return err
@@ -177,7 +175,6 @@ func (t *TUI) DisplayConcurrencyInfo(ctx context.Context, threads int, shardInde
 		return
 	}
 
-	t.ensureStarted(ctx, WithTestMode())
 	t.send(concurrencyMsg{threads: threads, shardIndex: shardIndex, shards: count})
 }
 
@@ -187,7 +184,6 @@ func (t *TUI) DisplayUpcomingTestsInfo(ctx context.Context, i int) {
 		return
 	}
 
-	t.ensureStarted(ctx, WithTestMode())
 	t.send(upcomingMsg{count: i})
 }
 
@@ -201,8 +197,6 @@ func (t *TUI) DisplayStartingTestInfo(ctx context.Context, currentMutation m.Mut
 	if err := ctx.Err(); err != nil {
 		return
 	}
-
-	t.ensureStarted(ctx, WithTestMode())
 
 	path := ""
 	fileHash := ""
@@ -226,8 +220,6 @@ func (t *TUI) DisplayCompletedTestInfo(ctx context.Context, currentMutation m.Mu
 	if err := ctx.Err(); err != nil {
 		return
 	}
-
-	t.ensureStarted(ctx, WithTestMode())
 
 	status := "unknown"
 	if results, ok := mutationResult[currentMutation.Type]; ok && len(results) > 0 {
@@ -258,7 +250,6 @@ func (t *TUI) DisplayMutationScore(ctx context.Context, score domain.MutationSco
 		return
 	}
 
-	t.ensureStarted(ctx, WithTestMode())
 	t.send(mutationScoreMsg{score: score})
 }
 
@@ -294,10 +285,6 @@ func (t *TUI) DisplayUpdateNotice(ctx context.Context, notice domain.UpdateNotic
 	if program != nil {
 		program.Send(updateNoticeMsg{latest: notice.Latest})
 	}
-}
-
-func (t *TUI) ensureStarted(ctx context.Context, options ...StartOption) {
-	_ = t.Start(ctx, options...)
 }
 
 func (t *TUI) send(msg tea.Msg) {

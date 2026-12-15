@@ -59,16 +59,11 @@ func TestTUI_StartWithModel_WaitAndClose(t *testing.T) {
 	}
 }
 
-func TestTUI_Send_And_EnsureStarted_NoPanic(t *testing.T) {
-	var buf bytes.Buffer
-	tui := NewTUI(&buf)
-
-	// send before start should be no-op
+func TestTUI_Send_IdleAndClosedNoPanic(t *testing.T) {
+	tui := NewTUI(&bytes.Buffer{})
 	tui.send(upcomingMsg{count: 1})
 
-	// ensureStarted should not start once closed
 	tui.state = tuiClosed
-	tui.ensureStarted(context.Background())
 	tui.send(upcomingMsg{count: 1})
 }
 
@@ -168,9 +163,6 @@ func TestTUI_MultipleClose(t *testing.T) {
 func TestTUI_DisplayMethods_NoProgram(t *testing.T) {
 	var buf bytes.Buffer
 	tui := NewTUI(&buf)
-
-	// Avoid starting Bubble Tea program in tests
-	tui.state = tuiClosed
 
 	ctx := context.Background()
 	if err := tui.DisplayEstimation(ctx, domain.Estimation{}, nil); err != nil {
@@ -614,18 +606,6 @@ func TestTUI_DisplayUpdateNotice_SentOnceOnStart(t *testing.T) {
 		case <-deadline:
 			t.Fatal("updateNoticeMsg was not sent on start")
 		}
-	}
-}
-
-func TestTUI_TestDisplayStartsTestMode(t *testing.T) {
-	var buf bytes.Buffer
-
-	tui := headlessTUI(&buf)
-	tui.DisplayConcurrencyInfo(context.Background(), 2, 0, 1)
-	tui.Close(context.Background())
-
-	if got := buf.String(); strings.Contains(got, "Loading mutation list") {
-		t.Fatalf("DisplayConcurrencyInfo started estimate mode: %q", got)
 	}
 }
 
