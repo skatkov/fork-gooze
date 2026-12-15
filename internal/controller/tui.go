@@ -124,14 +124,12 @@ func (t *TUI) Close(_ context.Context) {
 // Wait blocks until the UI is closed by the user or ctx is canceled.
 func (t *TUI) Wait(ctx context.Context) {
 	t.mu.Lock()
-
-	if t.state != tuiRunning {
-		t.mu.Unlock()
-		return
-	}
-
 	done := t.done
 	t.mu.Unlock()
+
+	if done == nil {
+		return
+	}
 
 	select {
 	case <-done:
