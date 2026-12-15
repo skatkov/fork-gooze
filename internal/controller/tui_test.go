@@ -492,11 +492,10 @@ func isDone(done <-chan struct{}, wait time.Duration) bool {
 
 func TestTUI_CloseQuitsEvenWhenCanceled(t *testing.T) {
 	tui, _ := startRecording(t)
-	done := tui.done
 
 	tui.Close(canceledContext())
 
-	if tui.state != tuiClosed || tui.program != nil || tui.done != nil || !isDone(done, 5*time.Second) {
+	if tui.state != tuiClosed || tui.program != nil || !isDone(tui.done, 5*time.Second) {
 		t.Fatal("Close with a canceled context did not quit the program")
 	}
 
@@ -567,10 +566,9 @@ func TestTUI_WaitReturnsWhenContextCanceled(t *testing.T) {
 		t.Fatal("Wait did not return after ctx was canceled")
 	}
 
-	done := tui.done
 	tui.Close(ctx)
 
-	if tui.state != tuiClosed || !isDone(done, 5*time.Second) {
+	if tui.state != tuiClosed || !isDone(tui.done, 5*time.Second) {
 		t.Fatal("Close after Wait did not quit the program")
 	}
 }

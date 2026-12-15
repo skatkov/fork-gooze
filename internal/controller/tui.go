@@ -84,15 +84,14 @@ func (t *TUI) startWithModel(model tea.Model) error {
 	// Use alt screen to hide the command line
 	options := append([]tea.ProgramOption{tea.WithOutput(t.output), tea.WithAltScreen(), tea.WithMouseCellMotion()}, t.options...)
 	program := tea.NewProgram(model, options...)
-	done := make(chan struct{})
 	t.program = program
-	t.done = done
+	t.done = make(chan struct{})
 	t.state = tuiRunning
 
 	go func() {
 		_, _ = program.Run()
 
-		close(done)
+		close(t.done)
 	}()
 
 	if t.notice != nil {
@@ -116,7 +115,6 @@ func (t *TUI) Close(_ context.Context) {
 	program := t.program
 	done := t.done
 	t.program = nil
-	t.done = nil
 	t.mu.Unlock()
 
 	program.Send(tea.Quit())
