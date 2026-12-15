@@ -66,9 +66,10 @@ func TestTUI_Send_And_EnsureStarted_NoPanic(t *testing.T) {
 	// send before start should be no-op
 	tui.send(upcomingMsg{count: 1})
 
-	// ensureStarted should not re-start when already started
-	tui.started = true
+	// ensureStarted should not start once closed
+	tui.state = tuiClosed
 	tui.ensureStarted(context.Background())
+	tui.send(upcomingMsg{count: 1})
 }
 
 func TestTUI_DisplayCompletedTestInfo_WithDiff(t *testing.T) {
@@ -151,7 +152,14 @@ func TestTUI_MultipleClose(t *testing.T) {
 	tui.Close(ctx) // Close again should be safe
 
 	tui2 := NewTUI(&buf)
-	tui2.Wait(ctx) // Wait without start should be no-op
+	waitDone := make(chan struct{})
+	go func() {
+		tui2.Wait(ctx) // Wait without start should be no-op
+		close(waitDone)
+	}()
+	if !isDone(waitDone, time.Second) {
+		t.Fatal("Wait without start did not return")
+	}
 
 	tui3 := NewTUI(&buf)
 	tui3.Close(ctx) // Close without start should be no-op
@@ -162,7 +170,7 @@ func TestTUI_DisplayMethods_NoProgram(t *testing.T) {
 	tui := NewTUI(&buf)
 
 	// Avoid starting Bubble Tea program in tests
-	tui.started = true
+	tui.state = tuiClosed
 
 	ctx := context.Background()
 	if err := tui.DisplayEstimation(ctx, domain.Estimation{}, nil); err != nil {
@@ -434,7 +442,7 @@ func renderedBy(t *testing.T, options ...StartOption) string {
 		t.Fatalf("Start error = %v", err)
 	}
 
-	if !tui.started {
+	if tui.state != tuiRunning {
 		t.Fatal("Start did not start the program")
 	}
 
@@ -462,7 +470,7 @@ func TestTUI_StartDoesNothingOnceCanceled(t *testing.T) {
 		t.Fatalf("Start error = %v, want context.Canceled", err)
 	}
 
-	if tui.started || tui.program != nil {
+	if tui.state != tuiIdle || tui.program != nil {
 		t.Fatal("Start started the program with a canceled context")
 	}
 }
@@ -475,7 +483,7 @@ func TestTUI_StartsOneProgram(t *testing.T) {
 		t.Fatalf("second startWithModel error = %v", err)
 	}
 
-	if !tui.started || tui.program != program {
+	if tui.state != tuiRunning || tui.program != program {
 		t.Fatal("a second start replaced the running program")
 	}
 }
@@ -490,25 +498,30 @@ func isDone(done <-chan struct{}, wait time.Duration) bool {
 	}
 }
 
-func TestTUI_CloseQuitsTheProgramOnce(t *testing.T) {
+func TestTUI_CloseQuitsEvenWhenCanceled(t *testing.T) {
 	tui, _ := startRecording(t)
+	done := tui.done
 
 	tui.Close(canceledContext())
 
-	if tui.closed || isDone(tui.done, 50*time.Millisecond) {
-		t.Fatal("Close with a canceled context quit the program")
+	if tui.state != tuiClosed || tui.program != nil || tui.done != nil || !isDone(done, 5*time.Second) {
+		t.Fatal("Close with a canceled context did not quit the program")
 	}
 
+	// Second Close and Start after Close are no-ops.
 	tui.Close(context.Background())
 
-	if !tui.closed || !isDone(tui.done, 5*time.Second) {
-		t.Fatal("Close did not quit the program")
+	if err := tui.Start(context.Background()); err != nil {
+		t.Fatalf("Start after Close error = %v", err)
+	}
+
+	if tui.state != tuiClosed || tui.program != nil {
+		t.Fatal("Start restarted a closed TUI")
 	}
 }
 
-func TestTUI_CloseAndWaitWithoutAProgramReturn(t *testing.T) {
+func TestTUI_CloseAndWaitWhenIdleOrClosedReturn(t *testing.T) {
 	tui := NewTUI(&bytes.Buffer{})
-	tui.started = true
 
 	returned := make(chan struct{})
 
@@ -519,11 +532,100 @@ func TestTUI_CloseAndWaitWithoutAProgramReturn(t *testing.T) {
 	}()
 
 	if !isDone(returned, 5*time.Second) {
-		t.Fatal("Close and Wait did not return for a TUI without a program")
+		t.Fatal("Close and Wait did not return for an idle TUI")
 	}
 
-	if tui.closed {
-		t.Fatal("Close marked a TUI without a program as closed")
+	if tui.state != tuiIdle {
+		t.Fatalf("Close changed idle state to %v", tui.state)
+	}
+
+	tui.state = tuiClosed
+
+	returnedClosed := make(chan struct{})
+
+	go func() {
+		tui.Close(context.Background())
+		tui.Wait(context.Background())
+		close(returnedClosed)
+	}()
+
+	if !isDone(returnedClosed, 5*time.Second) {
+		t.Fatal("Close and Wait did not return for a closed TUI")
+	}
+}
+
+func TestTUI_WaitReturnsWhenContextCanceled(t *testing.T) {
+	tui, _ := startRecording(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waited := make(chan struct{})
+
+	go func() {
+		tui.Wait(ctx)
+		close(waited)
+	}()
+
+	if isDone(waited, 50*time.Millisecond) {
+		t.Fatal("Wait returned while the program runs")
+	}
+
+	cancel()
+
+	if !isDone(waited, 5*time.Second) {
+		t.Fatal("Wait did not return after ctx was canceled")
+	}
+
+	done := tui.done
+	tui.Close(ctx)
+
+	if tui.state != tuiClosed || !isDone(done, 5*time.Second) {
+		t.Fatal("Close after Wait did not quit the program")
+	}
+}
+
+func TestTUI_DisplayUpdateNotice_SentOnceOnStart(t *testing.T) {
+	msgs := make(chan tea.Msg, 16)
+	tui := headlessTUI(&bytes.Buffer{})
+
+	tui.DisplayUpdateNotice(context.Background(), domain.UpdateNotice{Latest: "v2.0.0"})
+
+	if err := tui.startWithModel(recordingModel{msgs: msgs}); err != nil {
+		t.Fatalf("startWithModel error = %v", err)
+	}
+
+	t.Cleanup(func() { tui.Close(context.Background()) })
+
+	// Wait until the goroutine started in startWithModel delivers the notice.
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case msg := <-msgs:
+			if notice, ok := msg.(updateNoticeMsg); ok {
+				if notice.latest != "v2.0.0" {
+					t.Fatalf("notice.latest = %q, want v2.0.0", notice.latest)
+				}
+
+				// After Close, another notice must not be sent.
+				tui.Close(context.Background())
+				tui.DisplayUpdateNotice(context.Background(), domain.UpdateNotice{Latest: "v2.1.0"})
+
+				return
+			}
+		case <-deadline:
+			t.Fatal("updateNoticeMsg was not sent on start")
+		}
+	}
+}
+
+func TestTUI_TestDisplayStartsTestMode(t *testing.T) {
+	var buf bytes.Buffer
+
+	tui := headlessTUI(&buf)
+	tui.DisplayConcurrencyInfo(context.Background(), 2, 0, 1)
+	tui.Close(context.Background())
+
+	if got := buf.String(); strings.Contains(got, "Loading mutation list") {
+		t.Fatalf("DisplayConcurrencyInfo started estimate mode: %q", got)
 	}
 }
 
