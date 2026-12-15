@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"maps"
 	"path/filepath"
@@ -265,7 +266,7 @@ func rewritePackageFiles(entry *pkgSchemata, originals map[string][]byte, exclud
 // available; handled is false when the caller should fall back to ws.Run.
 func (c *schemataCache) run(ctx context.Context, mutation m.Mutation) (m.Result, bool) {
 	entry := c.entry(mutation)
-	if entry == nil {
+	if entry == nil || !entry.tracked[mutation.ID] {
 		return nil, false
 	}
 
@@ -287,6 +288,35 @@ func (c *schemataCache) run(ctx context.Context, mutation m.Mutation) (m.Result,
 	status, killedBy := classifyMutantOutput(ctx, output, testErr, m.Path(mutation.Source.Origin.FullPath))
 
 	return resultForOutcome(mutation, status, killedBy), true
+}
+
+// checkTests runs the unmutated tests of mutation's package through its
+// compiled schemata binary (GOOZE_ACTIVE_MUTANT=""). handled is false when no
+// compiled binary is available and the caller should fall back to CheckTests.
+func (c *schemataCache) checkTests(ctx context.Context, mutation m.Mutation) (bool, error) {
+	entry := c.entry(mutation)
+	if entry == nil {
+		return false, nil
+	}
+
+	switch entry.state {
+	case schemataReady:
+	default:
+		return false, nil
+	}
+
+	output, testErr := entry.compiled.Run(ctx, "", nil)
+	if testErr == nil {
+		return true, nil
+	}
+
+	return true, &FailingTestsError{
+		Package:    packageOf(mutation.Source.Origin.ShortPath),
+		Output:     output,
+		TimedOut:   ctx.Err() != nil,
+		OverMemory: errors.Is(testErr, ErrMemoryLimit),
+		OverDisk:   errors.Is(testErr, ErrDiskLimit),
+	}
 }
 
 // finish releases a package's compiled binary once its last indexed mutant
@@ -339,4 +369,25 @@ func (w *schemataWorkspace) Run(ctx context.Context, mutation m.Mutation) (m.Res
 	}
 
 	return w.Workspace.Run(ctx, mutation)
+}
+
+func (w *schemataWorkspace) baselineChecker(fallback TestChecker) TestChecker {
+	if w.schemata == nil {
+		return fallback
+	}
+
+	return schemataBaselineChecker{schemata: w.schemata, fallback: fallback}
+}
+
+type schemataBaselineChecker struct {
+	schemata *schemataCache
+	fallback TestChecker
+}
+
+func (c schemataBaselineChecker) CheckTests(ctx context.Context, mutation m.Mutation) error {
+	if handled, err := c.schemata.checkTests(ctx, mutation); handled {
+		return err
+	}
+
+	return c.fallback.CheckTests(ctx, mutation)
 }

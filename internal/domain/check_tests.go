@@ -207,10 +207,12 @@ func derivedTimeout(baseline time.Duration, factor int, limit time.Duration) tim
 }
 
 // checkTests checks that the tests of mutation's package pass without any
-// mutation, under the same timeout as a mutant. A check cut short by the run
-// ending passes, so the mutant reports the cancellation as before.
-func (w *workflow) checkTests(ctx context.Context, checks *testChecks, ws Workspace, mutation m.Mutation, timeout time.Duration) error {
-	checker, ok := ws.(TestChecker)
+// mutation, under the same timeout as a mutant. When a schemata binary can be
+// compiled for the package, the baseline runs against it with
+// GOOZE_ACTIVE_MUTANT="" so the package is only built once. A check cut short
+// by the run ending passes, so the mutant reports the cancellation as before.
+func (w *workflow) checkTests(ctx context.Context, checks *testChecks, ws *schemataWorkspace, mutation m.Mutation, timeout time.Duration) error {
+	checker, ok := ws.Workspace.(TestChecker)
 	if !ok || mutation.Source.Test == nil || mutation.Source.Origin == nil {
 		return nil
 	}
@@ -230,7 +232,9 @@ func (w *workflow) checkTests(ctx context.Context, checks *testChecks, ws Worksp
 			reporter.DisplayBaselineCheck(progress)
 		}
 
-		baseline, err := w.runBaseline(ctx, checks, checker, mutation, progress.Package, timeout)
+		ws.schemata.prepare(ctx, mutation, timeout)
+
+		baseline, err := w.runBaseline(ctx, checks, ws.baselineChecker(checker), mutation, progress.Package, timeout)
 		logMutantTimeout(progress.Package, baseline, err, checks.timeoutFactor(), timeout)
 
 		if reportsProgress {
@@ -257,6 +261,12 @@ func (w *workflow) runBaseline(ctx context.Context, checks *testChecks, checker 
 	var slowest time.Duration
 
 	for range checks.policy.runs {
+		if ctx.Err() != nil {
+			// Equivalent mutant: the run is ending, so no mutant uses the time.
+			//gooze:ignore numbers
+			return 0, nil //nolint:nilerr // a check the run ending cut short passes; the mutant reports the cancellation.
+		}
+
 		started := time.Now()
 
 		errs = append(errs, checkWithin(ctx, checker, mutation, timeout))

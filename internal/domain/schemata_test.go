@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -251,11 +252,11 @@ func TestSchemataCache_FallbackCases(t *testing.T) {
 	aSub, aMul, bSub := subPlus(origA, "-"), subPlus(origA, "*"), subPlus(origB, "-")
 
 	for _, tc := range []struct {
-		name               string
-		files              map[string][]byte
-		muts               [][3]string
+		name                string
+		files               map[string][]byte
+		muts                [][3]string
 		rootErr, compileErr error
-		wantCalls          int
+		wantCalls           int
 	}{
 		{"fewer than two mutants", map[string][]byte{"a.go": origA}, [][3]string{{"a1", "a.go", aSub}}, nil, nil, 0},
 		{"mixed package names pa<pb", map[string][]byte{"a.go": origA, "b.go": origB}, [][3]string{{"a1", "a.go", aSub}, {"b1", "b.go", bSub}}, nil, nil, 0},
@@ -333,6 +334,156 @@ func TestSchemataCache_FallbackCases(t *testing.T) {
 	})
 }
 
+func TestSchemataCache_CheckTestsReusesCompiledBinary(t *testing.T) {
+	ctx := context.Background()
+	orig := []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n")
+	calcDir := filepath.Join("/repo", "calc")
+	mut1 := testMut(calcDir, "calc", "m1", "calc.go", subPlus(orig, "-"))
+	mut2 := testMut(calcDir, "calc", "m2", "calc.go", subPlus(orig, "*"))
+
+	newFixture := func(t *testing.T, runner *fakeSchemataRunner) (*schemataCache, *stubCheckingWorkspace) {
+		t.Helper()
+		fs := newStubFS("/repo", map[string][]byte{"calc/calc.go": orig})
+		spill, err := pkg.FromSlice([]m.Mutation{mut1, mut2})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = spill.Close() })
+
+		cache := newSchemataCache(ctx, WorkspaceOverlay, fs, NewOrchestrator(fs, runner), spill, nil)
+		require.NotNil(t, cache)
+		t.Cleanup(cache.Close)
+
+		return cache, &stubCheckingWorkspace{}
+	}
+
+	t.Run("compiles once for baseline and all mutants", func(t *testing.T) {
+		runner := &fakeSchemataRunner{
+			runResults: map[string]fakeRun{
+				"":   {out: "PASS\n"},
+				"m1": {out: "--- FAIL: TestAdd (0.00s)\n", err: errors.New("exit 1")},
+				"m2": {out: "PASS\n"},
+			},
+		}
+		cache, fallback := newFixture(t, runner)
+		checks := newTestChecks(baselinePolicy{runs: 1}, TestSelectionPackage, WorkspaceOverlay)
+		wf := &workflow{progress: startReporter{}}
+		ws := cache.wrap(fallback)
+
+		out1 := wf.runMutation(ctx, ws, checks, nil, mut1, 0, mutantLimits{timeout: time.Minute})
+		require.NoError(t, out1.err)
+		assert.Equal(t, rpt.Killed, out1.result[mgen.Arithmetic][0].Status)
+
+		out2 := wf.runMutation(ctx, ws, checks, nil, mut2, 0, mutantLimits{timeout: time.Minute})
+		require.NoError(t, out2.err)
+		assert.Equal(t, rpt.Survived, out2.result[mgen.Arithmetic][0].Status)
+
+		assert.Equal(t, 1, runner.compileCalls, "compiled once for baseline + mutants")
+		assert.Equal(t, 0, fallback.checkCalls, "baseline ran through compiled schemata binary")
+		assert.Equal(t, 0, fallback.calls, "mutants ran through compiled schemata binary")
+		assert.Equal(t, []string{"", "m1", "m2"}, runner.runIDs)
+		assert.Equal(t, 1, runner.closeCalls, "binary evicted when last mutant finished")
+	})
+
+	t.Run("baseline failure surfaces FailingTestsError and evicts binary", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			runErr     error
+			cancelCtx  bool
+			overMemory bool
+			overDisk   bool
+			timedOut   bool
+		}{
+			"test failure": {runErr: errors.New("exit 1")},
+			"memory limit": {runErr: ErrMemoryLimit, overMemory: true},
+			"disk limit":   {runErr: ErrDiskLimit, overDisk: true},
+			"timed out":    {runErr: context.DeadlineExceeded, cancelCtx: true, timedOut: true},
+		} {
+			t.Run(name, func(t *testing.T) {
+				runner := &fakeSchemataRunner{
+					runResults: map[string]fakeRun{"": {out: "--- FAIL: TestAdd\n", err: tc.runErr}},
+				}
+				cache, fallback := newFixture(t, runner)
+				cache.prepare(ctx, mut1, time.Minute)
+
+				runCtx := ctx
+				if tc.cancelCtx {
+					var cancel context.CancelFunc
+					runCtx, cancel = context.WithCancel(ctx)
+					cancel()
+				}
+
+				handled, err := cache.checkTests(runCtx, mut1)
+				require.True(t, handled)
+
+				var failing *FailingTestsError
+				require.ErrorAs(t, err, &failing)
+				assert.Equal(t, "./calc", failing.Package)
+				assert.Equal(t, "--- FAIL: TestAdd\n", failing.Output)
+				assert.Equal(t, tc.overMemory, failing.OverMemory)
+				assert.Equal(t, tc.overDisk, failing.OverDisk)
+				assert.Equal(t, tc.timedOut, failing.TimedOut)
+
+				if !tc.cancelCtx {
+					checks := newTestChecks(baselinePolicy{runs: 1}, TestSelectionPackage, WorkspaceOverlay)
+					wf := &workflow{progress: startReporter{}}
+					ws := cache.wrap(fallback)
+
+					o1 := wf.runMutation(ctx, ws, checks, nil, mut1, 0, mutantLimits{timeout: time.Minute})
+					o2 := wf.runMutation(ctx, ws, checks, nil, mut2, 0, mutantLimits{timeout: time.Minute})
+					require.ErrorAs(t, o1.err, &failing)
+					require.ErrorAs(t, o2.err, &failing)
+					assert.Equal(t, 1, runner.closeCalls, "binary evicted after failing baseline mutants finish")
+					assert.Equal(t, 0, fallback.checkCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("falls back to workspace CheckTests when schemata is unavailable", func(t *testing.T) {
+		var nilCache *schemataCache
+		handled, err := nilCache.checkTests(ctx, mut1)
+		assert.False(t, handled)
+		assert.NoError(t, err)
+
+		runner := &fakeSchemataRunner{compileErr: errors.New("compile failed")}
+		cache, fallback := newFixture(t, runner)
+
+		// Pending state does not handle checkTests.
+		handled, err = cache.checkTests(ctx, mut1)
+		assert.False(t, handled)
+		assert.NoError(t, err)
+
+		// Compile failure closes schemata and falls back to workspace CheckTests.
+		checks := newTestChecks(baselinePolicy{runs: 1}, TestSelectionPackage, WorkspaceOverlay)
+		wf := &workflow{progress: startReporter{}}
+		ws := cache.wrap(fallback)
+
+		out := wf.runMutation(ctx, ws, checks, nil, mut1, 0, mutantLimits{timeout: time.Minute})
+		require.NoError(t, out.err)
+		assert.Equal(t, 1, fallback.checkCalls)
+		assert.Equal(t, 1, fallback.calls)
+
+		// Untracked mutant does not touch schemata.
+		untracked := testMut(calcDir, "calc", "untracked", "calc.go", subPlus(orig, "-"))
+		_, ok := cache.run(ctx, untracked)
+		assert.False(t, ok)
+	})
+
+	t.Run("cancellation during schemata prepare skips fallback CheckTests", func(t *testing.T) {
+		runCtx, cancel := context.WithCancel(ctx)
+		runner := &fakeSchemataRunner{
+			compileErr: context.Canceled,
+			onCompile:  cancel,
+		}
+		cache, fallback := newFixture(t, runner)
+		checks := newTestChecks(baselinePolicy{runs: 1}, TestSelectionPackage, WorkspaceOverlay)
+		wf := &workflow{progress: startReporter{}}
+		ws := cache.wrap(fallback)
+
+		err := wf.checkTests(runCtx, checks, ws, mut1, time.Minute)
+		require.NoError(t, err)
+		assert.Equal(t, 0, fallback.checkCalls)
+	})
+}
+
 func subPlus(src []byte, op string) string { return strings.Replace(string(src), "+", op, 1) }
 
 func testMut(pkgDir, shortPkg, id, file, code string) m.Mutation {
@@ -356,8 +507,20 @@ func (s *stubFallbackWorkspace) Run(_ context.Context, mut m.Mutation) (m.Result
 
 func (*stubFallbackWorkspace) Close(context.Context) {}
 
+type stubCheckingWorkspace struct {
+	stubFallbackWorkspace
+	checkCalls int
+	checkErr   error
+}
+
+func (s *stubCheckingWorkspace) CheckTests(_ context.Context, _ m.Mutation) error {
+	s.checkCalls++
+	return s.checkErr
+}
+
 type stubSchemataFS struct {
 	SourceFSAdapter
+	mu      sync.Mutex
 	files   map[string][]byte
 	reads   map[string]int
 	rootErr error
@@ -372,6 +535,8 @@ func newStubFS(base string, relFiles map[string][]byte) *stubSchemataFS {
 }
 
 func (f *stubSchemataFS) ReadFile(_ context.Context, path m.Path) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.reads[string(path)]++
 	data, ok := f.files[string(path)]
 	if !ok {
@@ -393,17 +558,22 @@ type fakeSchemataRunner struct {
 	TestRunnerAdapter
 	badByAttempt    []string
 	compileErr      error
+	onCompile       func()
 	compileCalls    int
 	closeCalls      int
 	lastHasDeadline bool
 	lastFiles       map[string][]byte
 	runResults      map[string]fakeRun
+	runIDs          []string
 }
 
 func (r *fakeSchemataRunner) CompilePackage(ctx context.Context, _, _, _ string, files map[string][]byte) (CompiledPackage, string, error) {
 	r.compileCalls++
 	_, r.lastHasDeadline = ctx.Deadline()
 	r.lastFiles = files
+	if r.onCompile != nil {
+		r.onCompile()
+	}
 	if r.compileCalls > 10 {
 		panic("unexpected retry loop in CompilePackage")
 	}
@@ -425,6 +595,7 @@ func (r *fakeSchemataRunner) CompilePackage(ctx context.Context, _, _, _ string,
 }
 
 func (r *fakeSchemataRunner) Run(_ context.Context, mutantID string, _ []string) (string, error) {
+	r.runIDs = append(r.runIDs, mutantID)
 	res := r.runResults[mutantID]
 	return res.out, res.err
 }

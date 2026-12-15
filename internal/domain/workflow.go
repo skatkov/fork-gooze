@@ -440,7 +440,7 @@ func (w *workflow) testMutations(ctx context.Context, args TestArgs, sel Selecti
 	defer schemata.Close()
 
 	testing := time.Now()
-	reports, collected, err := w.testReports(runCtx, run.mutations, gate, sel, args.Threads, mutantLimits{timeout: args.MutationTimeout, retries: args.TimeoutRetries}, args.Workspace, watch, checks, schemata)
+	reports, collected, err := w.testReports(runCtx, run.mutations, hasMultiplePackages(sources.changed), gate, sel, args.Threads, mutantLimits{timeout: args.MutationTimeout, retries: args.TimeoutRetries}, args.Workspace, watch, checks, schemata)
 
 	if reports == nil {
 		slog.Error("Failed to run mutation tests", "error", err)
@@ -1459,14 +1459,10 @@ func (w *workflow) loadCoverage(ctx context.Context, profile m.Path) (*CoverageI
 
 func (w *workflow) testReports(
 	ctx context.Context,
-	mutations pkg.FileSpill[m.Mutation],
-	gate *CoverageIndex,
-	sel Selection,
-	threads int,
-	limits mutantLimits,
-	workspace WorkspaceMode,
-	watch *failFastWatch,
-	checks *testChecks, schemata *schemataCache,
+	mutations pkg.FileSpill[m.Mutation], multiPkg bool,
+	gate *CoverageIndex, sel Selection, threads int,
+	limits mutantLimits, workspace WorkspaceMode,
+	watch *failFastWatch, checks *testChecks, schemata *schemataCache,
 ) (pkg.FileSpill[m.Report], *collectorResult, error) {
 	reports, err := newReportSpill()
 	if err != nil {
@@ -1480,6 +1476,7 @@ func (w *workflow) testReports(
 	// hand a mutation to a thread whose worker is idle, giving true load balancing.
 	queues := makeQueues(effectiveThreads)
 	results := make(chan mutationOutcome, effectiveThreads)
+	readiness := packageReadinessFor(effectiveThreads, multiPkg)
 
 	// A failed report write stops the dispatch of mutants.
 	dispatchCtx, stop := context.WithCancelCause(ctx)
@@ -1491,10 +1488,10 @@ func (w *workflow) testReports(
 
 	var group errgroup.Group
 
-	group.Go(w.dispatchMutations(dispatchCtx, mutations, gate, watch, queues, results))
+	group.Go(w.dispatchMutations(dispatchCtx, mutations, gate, watch, queues, readiness, results))
 
 	for threadID := range effectiveThreads {
-		group.Go(w.consumeMutations(ctx, queues[threadID], threadID, limits, workspace, checks, schemata, watch, results))
+		group.Go(w.consumeMutations(ctx, queues[threadID], threadID, limits, workspace, checks, schemata, readiness, watch, results))
 	}
 
 	runErr := group.Wait()
@@ -1628,37 +1625,25 @@ func buildReport(mutation m.Mutation, result m.Result, scope *rpt.Scope) m.Repor
 // hands each one to a ready worker queue, short-circuiting mutations on lines
 // the coverage profile marks as uncovered, skipping files the fail-fast
 // watch gave up on, and closes every queue when done so the workers
-// terminate.
+// terminate. When readiness is non-nil and multiple workers run, it interleaves
+// packages so workers compile and baseline distinct packages in parallel.
 func (w *workflow) dispatchMutations(
 	ctx context.Context,
 	mutations pkg.FileSpill[m.Mutation],
 	gate *CoverageIndex,
 	watch *failFastWatch,
 	queues []chan m.Mutation,
+	readiness *packageReadiness,
 	results chan<- mutationOutcome,
 ) func() error {
 	return func() error {
 		defer closeQueues(queues)
 
-		return mutations.Range(func(_ uint64, mutation m.Mutation) error {
-			if watch.skips(mutation.Source.Key()) {
-				return nil
-			}
+		if len(queues) > 1 && readiness != nil {
+			return dispatchInterleaved(ctx, mutations, gate, watch, queues, readiness, results)
+		}
 
-			if result, ok := resultWithoutRun(mutation, gate); ok {
-				mutation.MutatedCode = nil
-
-				if err := sendOutcome(ctx, results, mutationOutcome{mutation: mutation, result: result}); err != nil {
-					return err
-				}
-
-				watch.record(mutation, result)
-
-				return nil
-			}
-
-			return dispatch(ctx, queues, mutation)
-		})
+		return dispatchSequential(ctx, mutations, gate, watch, queues, results)
 	}
 }
 
@@ -1732,6 +1717,7 @@ func (w *workflow) consumeMutations(
 	workspace WorkspaceMode,
 	checks *testChecks,
 	schemata *schemataCache,
+	readiness *packageReadiness,
 	watch *failFastWatch,
 	results chan<- mutationOutcome,
 ) func() error {
@@ -1743,10 +1729,11 @@ func (w *workflow) consumeMutations(
 
 		for mutation := range queue {
 			if ctx.Err() != nil || watch.skips(mutation.Source.Key()) {
+				readiness.markReady(packageDir(mutation))
 				continue
 			}
 
-			outcome := w.runMutation(ctx, runWS, checks, mutation, threadID, limits)
+			outcome := w.runMutation(ctx, runWS, checks, readiness, mutation, threadID, limits)
 			// Recorded before the next mutation, so a stop starts no other test.
 			if outcome.result != nil {
 				watch.record(outcome.mutation, outcome.result)
@@ -1769,17 +1756,22 @@ func (w *workflow) runMutation(
 	ctx context.Context,
 	ws *schemataWorkspace,
 	checks *testChecks,
+	readiness *packageReadiness,
 	mutation m.Mutation,
 	threadID int,
 	limits mutantLimits,
 ) mutationOutcome {
-	if err := w.checkTests(ctx, checks, ws.Workspace, mutation, limits.timeout); err != nil {
+	dir := packageDir(mutation)
+	defer ws.schemata.finish(mutation)
+	defer readiness.markReady(dir)
+
+	if err := w.checkTests(ctx, checks, ws, mutation, limits.timeout); err != nil {
 		mutation.MutatedCode = nil
 
 		return mutationOutcome{mutation: mutation, err: err}
 	}
 
-	limits.timeout = checks.mutantTimeout(packageDir(mutation), limits.timeout)
+	limits.timeout = checks.mutantTimeout(dir, limits.timeout)
 
 	ctx, covered := checks.selectTests(ctx, ws.Workspace, mutation)
 	if !covered {
@@ -1789,7 +1781,7 @@ func (w *workflow) runMutation(
 	}
 
 	ws.schemata.prepare(ctx, mutation, limits.timeout)
-	defer ws.schemata.finish(mutation)
+	readiness.markReady(dir)
 
 	w.progress.DisplayStartingTestInfo(ctx, mutation, threadID)
 
