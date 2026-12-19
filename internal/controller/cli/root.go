@@ -61,7 +61,8 @@ var excludePatterns []string
 func init() {
 	configureRootFlags(rootCmd)
 
-	ui = controller.NewUI(rootCmd, controller.IsTTY(os.Stdout))
+	// The TUI waits for q to quit, so it also needs a stdin someone can type into.
+	ui = controller.NewUI(rootCmd, controller.IsTTY(os.Stdout) && controller.IsTTY(os.Stdin))
 }
 
 // UI returns the user interface the commands report to, for main to wire
